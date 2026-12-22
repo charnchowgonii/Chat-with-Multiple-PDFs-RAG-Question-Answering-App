@@ -1,0 +1,12 @@
+[
+  {
+    "question": "What was the total revenue in 2023?",
+    "source": "annual_report.pdf",
+    "page": 12
+  },
+  {
+    "question": "Who is the author of the second chapter?",
+    "source": "handbook.pdf",
+    "page": 3
+  }
+]
