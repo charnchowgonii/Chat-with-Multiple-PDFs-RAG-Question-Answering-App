@@ -1,139 +1,126 @@
-import streamlit as st
-from PyPDF2 import PdfReader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+import io
 import os
-from pathlib import Path
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
-from langchain_community.vectorstores import FAISS
-from langchain_core.prompts import PromptTemplate
+
+import streamlit as st
 from dotenv import load_dotenv
+
+from rag import config
+from rag.chain import condense_question, make_chat_model, make_embeddings, stream_answer
+from rag.loader import load_pdf_pages
+from rag.retrieval import HybridIndex, split_pages
 
 load_dotenv()
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-CHAT_MODEL = os.getenv("OPENROUTER_CHAT_MODEL", "openai/gpt-oss-120b")
-EMBEDDING_MODEL = os.getenv(
-    "OPENROUTER_EMBEDDING_MODEL", "openai/text-embedding-3-small"
+
+def get_api_key() -> str | None:
+    key = os.getenv("OPENROUTER_API_KEY")
+    if key:
+        return key
+    try:  # Streamlit Community Cloud stores keys in st.secrets
+        return st.secrets.get("OPENROUTER_API_KEY")
+    except Exception:  # no secrets file: running locally without st.secrets
+        return None
+
+
+@st.cache_resource(max_entries=8, show_spinner=False)
+def build_index(
+    files: tuple[tuple[str, bytes], ...], embedding_model: str, _api_key: str
+) -> tuple[HybridIndex | None, list[str]]:
+    """Build an index for a set of PDFs. Cached on the files' contents, so
+    re-uploading the same PDFs does not pay for embeddings again."""
+    pages, unreadable = [], []
+    for name, data in files:
+        try:
+            file_pages = load_pdf_pages(io.BytesIO(data), name)
+        except Exception:  # encrypted or corrupt PDF: skip it, keep the rest
+            unreadable.append(name)
+            continue
+        if file_pages:
+            pages.extend(file_pages)
+        else:
+            unreadable.append(name)
+    if not pages:
+        return None, unreadable
+    chunks = split_pages(pages)
+    return HybridIndex(chunks, make_embeddings(_api_key, embedding_model)), unreadable
+
+
+def show_sources(sources: list[dict]) -> None:
+    with st.expander(f"Sources ({len(sources)})", icon=":material/description:"):
+        for i, s in enumerate(sources, start=1):
+            st.markdown(f"**[{i}] {s['source']}**, page {s['page']}")
+            st.caption(s["text"][:400] + ("…" if len(s["text"]) > 400 else ""))
+
+
+st.set_page_config(page_title="Chat with your PDFs", page_icon=":material/chat:")
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+    st.session_state.index = None
+
+api_key = get_api_key()
+
+with st.sidebar:
+    st.header("Your documents")
+    uploads = st.file_uploader("Upload PDF files", type="pdf", accept_multiple_files=True)
+    if st.button("Process PDFs", type="primary", disabled=not uploads or not api_key):
+        with st.spinner("Reading and indexing…"):
+            files = tuple((f.name, f.getvalue()) for f in uploads)
+            index, unreadable = build_index(files, config.EMBEDDING_MODEL, api_key)
+        for name in unreadable:
+            st.warning(f"No text could be read from **{name}**. If it is scanned, run OCR first.")
+        st.session_state.index = index
+        st.session_state.messages = []
+        if index:
+            st.success(f"Indexed {len(index.chunks)} chunks.")
+
+    if st.session_state.index:
+        st.caption("Indexed: " + ", ".join(st.session_state.index.sources))
+        if st.button("Clear chat", icon=":material/delete:"):
+            st.session_state.messages = []
+            st.rerun()
+
+st.title("Chat with your PDFs")
+st.caption("Answers come only from your documents, with page citations.")
+
+if not api_key:
+    st.error("Set `OPENROUTER_API_KEY` in your `.env` file (see `.env.example`).")
+    st.stop()
+
+if not st.session_state.index:
+    st.info("Upload one or more PDFs in the sidebar and click **Process PDFs** to start.")
+
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+        if message.get("sources"):
+            show_sources(message["sources"])
+
+question = st.chat_input(
+    "Ask a question about your PDFs", disabled=st.session_state.index is None
 )
-FAISS_INDEX_PATH = "faiss_index_openrouter"
 
+if question:
+    with st.chat_message("user"):
+        st.markdown(question)
 
-def get_openrouter_api_key():
-    api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
-        raise RuntimeError("Set OPENROUTER_API_KEY in your .env file.")
-    return api_key
+    llm = make_chat_model(api_key)
+    with st.chat_message("assistant"):
+        try:
+            with st.spinner("Searching your documents…"):
+                search_query = condense_question(llm, st.session_state.messages, question)
+                docs = st.session_state.index.search(search_query)
+            answer = st.write_stream(stream_answer(llm, search_query, docs))
+        except Exception as error:  # network or API failure: show it, keep the chat usable
+            st.error(f"The model request failed: {error}")
+            st.stop()
+        sources = [
+            {"source": d.metadata["source"], "page": d.metadata["page"], "text": d.page_content}
+            for d in docs
+        ]
+        show_sources(sources)
 
-
-def get_embeddings():
-    return OpenAIEmbeddings(
-        model=EMBEDDING_MODEL,
-        api_key=get_openrouter_api_key(),
-        base_url=OPENROUTER_BASE_URL,
+    st.session_state.messages.append({"role": "user", "content": question})
+    st.session_state.messages.append(
+        {"role": "assistant", "content": answer, "sources": sources}
     )
-
-
-
-
-def get_pdf_text(pdf_docs):
-    text=""
-    for pdf in pdf_docs:
-        pdf_reader= PdfReader(pdf)
-        for page in pdf_reader.pages:
-            page_text = page.extract_text()
-            if page_text:
-                text += page_text
-    return  text
-
-
-
-def get_text_chunks(text):
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=10000, chunk_overlap=1000)
-    chunks = text_splitter.split_text(text)
-    return chunks
-
-
-def get_vector_store(text_chunks):
-    if not text_chunks:
-        raise ValueError("Cannot create a vector store without extracted PDF text.")
-
-    embeddings = get_embeddings()
-    vector_store = FAISS.from_texts(text_chunks, embedding=embeddings)
-    vector_store.save_local(FAISS_INDEX_PATH)
-
-
-def get_conversational_chain():
-
-    prompt_template = """
-    Answer the question as detailed as possible from the provided context, make sure to provide all the details, if the answer is not in
-    provided context just say, "answer is not available in the context", don't provide the wrong answer\n\n
-    Context:\n {context}?\n
-    Question: \n{question}\n
-
-    Answer:
-    """
-
-    model = ChatOpenAI(
-        model=CHAT_MODEL,
-        temperature=0.3,
-        api_key=get_openrouter_api_key(),
-        base_url=OPENROUTER_BASE_URL,
-    )
-
-    prompt = PromptTemplate(template = prompt_template, input_variables = ["context", "question"])
-    return prompt | model
-
-
-
-def user_input(user_question):
-    if not Path(FAISS_INDEX_PATH).exists():
-        st.error("Process your PDFs first to create an OpenRouter-compatible index.")
-        return
-
-    embeddings = get_embeddings()
-    
-    # This app creates the local index; never load an index from an untrusted source.
-    new_db = FAISS.load_local(
-        FAISS_INDEX_PATH, embeddings, allow_dangerous_deserialization=True
-    )
-    docs = new_db.similarity_search(user_question)
-
-    chain = get_conversational_chain()
-
-    
-    context = "\n\n".join(doc.page_content for doc in docs)
-    response = chain.invoke({"context": context, "question": user_question})
-
-    st.write("Reply: ", response.content)
-
-
-
-
-def main():
-    st.set_page_config("Chat PDF")
-    st.header("Chat with PDF using OpenRouter")
-
-    user_question = st.text_input("Ask a Question from the PDF Files")
-
-    if user_question:
-        user_input(user_question)
-
-    with st.sidebar:
-        st.title("Menu:")
-        pdf_docs = st.file_uploader("Upload your PDF Files and Click on the Submit & Process Button", accept_multiple_files=True)
-        if st.button("Submit & Process"):
-            with st.spinner("Processing..."):
-                raw_text = get_pdf_text(pdf_docs)
-                text_chunks = get_text_chunks(raw_text)
-                if not text_chunks:
-                    st.error(
-                        "No extractable text found. Upload a text-based PDF or OCR scanned PDFs first."
-                    )
-                else:
-                    get_vector_store(text_chunks)
-                    st.success("Done")
-
-
-
-if __name__ == "__main__":
-    main()
